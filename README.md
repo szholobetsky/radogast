@@ -121,6 +121,46 @@ hybrid: true                  # marker words + embeddings both
 trend_segments: 7             # sparkline bars per term
 ```
 
+## Plan mode (deepagent_md / deepagent_tree trees)
+
+Everything above analyzes one **conversation**. Plan mode instead analyzes a whole
+**generated document tree** (`index.md` + `item_*.md`, as written by 1bcoder's
+`/flow deepagent_md`, `deepagent_tree`, or `deepagent_tree_md`) for cross-branch
+redundancy, out-of-scope drift, and key-term coverage across every node at once.
+
+```bash
+# 1. Seed a target from index.md (wizard: key terms, out-of-scope, mandatory terms)
+radogast plan init plan1
+# <plan_dir> can be a bare plan name (resolved against ./.1bcoder/planMD/<name>
+# if cwd has a .1bcoder/ directory), a relative path, or an absolute path.
+
+# 2. Analyze
+radogast plan analyze plan1 --threshold 0.9
+```
+
+Per-node columns in the `text` report:
+
+| Column | Meaning |
+|---|---|
+| `cov=NN%` | key-term coverage for THIS node alone (terms formally *defined*, not just mentioned) |
+| `cum=NN%` | running coverage: union of terms defined by this node or any earlier one, in tree order -- a term counts once; should approach 100% by the last node, a `cum` that never climbs is the real gap signal |
+| `oos=N` | out-of-scope term hits found in this node's own content |
+| `cl=N` | which DUPLICATE CLUSTER this node belongs to, or `-` if none |
+| `~id (0.NN)` | nearest OTHER node by embedding similarity, and its score |
+
+`--format`:
+
+| Format | Contains |
+|---|---|
+| `text` (default) | colored console report -- summary line, legend, KEY TERM FIRST APPEARANCE table, DUPLICATE CLUSTERS breakdown, per-node table |
+| `json` | the full report structure (summary counts, clusters, term_appearances, every node's fields) -- for scripts |
+| `csv` | **only** the main per-node table, header row first (`id,title,coverage_ratio,cumulative_coverage,out_of_scope_hits,nearest_id,nearest_score,cluster_id`) -- no clusters breakdown, no term-appearance table, no legend |
+
+`--threshold` (cosine similarity, default 0.85) is **not pre-calibrated** -- it depends on
+the embedding model and how narrow the plan's own domain is. Run once, read the printed
+`~id (score)` nearest-neighbor column on nodes you already know are/aren't duplicates,
+and pick a cutoff from that instead of trusting the default blindly.
+
 ## MCP tools
 
 | Tool | Description |

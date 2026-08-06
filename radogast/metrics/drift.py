@@ -18,11 +18,17 @@ def _get_model(model_name: str):
     return _model_cache[model_name]
 
 
-def embed(texts: list[str], model_name: str) -> np.ndarray | None:
+def embed(texts: list[str], model_name: str, show_progress: bool = False) -> np.ndarray | None:
+    """show_progress defaults False -- the conversation-drift callers here
+    (compute_drift/compute_trajectory) embed 2-a-handful of texts at a time,
+    where a progress bar is just flicker. Plan-mode (similarity.embed_all)
+    passes True explicitly -- hundreds of texts, and the model's own
+    sentence_transformers.encode() progress bar (tqdm-based) is the natural,
+    already-built place to show it, not a hand-rolled wrapper loop."""
     model = _get_model(model_name)
     if model is None:
         return None
-    return model.encode(texts, normalize_embeddings=True)
+    return model.encode(texts, normalize_embeddings=True, show_progress_bar=show_progress)
 
 
 def cosine_angle(v1: np.ndarray, v2: np.ndarray) -> float:

@@ -1,4 +1,4 @@
-﻿"""CLI entry point: radogast init | analyze | watch | target derive | target validate"""
+﻿"""CLI entry point: radogast init | analyze | watch | target derive | target validate | plan init | plan analyze"""
 from __future__ import annotations
 import json
 import sys
@@ -11,6 +11,7 @@ import yaml
 from radogast import config as _cfg
 from radogast.target import load_target, derive_target, target_to_yaml, load_messages
 from radogast.analyzer import analyze, RadogastReport
+from radogast.plan_analyzer import analyze_plan, PlanReport
 
 # ── encoding-safe output ──────────────────────────────────────────────────────
 import sys as _sys
@@ -554,3 +555,313 @@ def target_validate(target_path):
     except Exception as e:
         click.echo(f"[radogast] error: {e}", err=True)
         sys.exit(1)
+
+
+# ── plan (deepagent_md / deepagent_tree tree analysis) ─────────────────────────
+
+@main.group()
+def plan():
+    """Analyze a deepagent_md/deepagent_tree plan directory (index.md + item_*.md)
+    for cross-branch redundancy, out-of-scope drift, and key-term coverage --
+    the tree-analysis counterpart to the conversation-analysis commands above.
+
+    'plan analyze' takes --format text|json|csv (default text) -- see
+    'radogast plan analyze --help' for what each one includes."""
+
+
+def _resolve_plan_dir(arg: str) -> Path | None:
+    """Resolve a plan-dir argument two ways, literal path first:
+
+    1. `arg` as a literal path (absolute, or relative to cwd) that already
+       contains index.md -- unchanged behavior, still works with a full path.
+    2. `<cwd>/.1bcoder/planMD/<arg>` -- the deepagent_md/deepagent_tree/
+       deepagent_spec naming convention (a bare plan name like "plan1"),
+       so `radogast plan init plan1` works from a project root exactly the
+       way `/flow deepagent_tree`'s own plan-naming already does, without
+       typing `.1bcoder/planMD/...` out by hand every time.
+
+    Returns None if neither resolves to a real plan directory (has its own
+    index.md) -- callers print both attempted paths so the error is
+    actionable instead of a bare "not found"."""
+    literal = Path(arg)
+    if literal.is_dir() and (literal / "index.md").is_file():
+        return literal.resolve()
+    candidate = Path.cwd() / ".1bcoder" / "planMD" / arg
+    if candidate.is_dir() and (candidate / "index.md").is_file():
+        return candidate.resolve()
+    return None
+
+
+@plan.command("init")
+@click.argument("plan_dir")
+def plan_init(plan_dir):
+    """Create <plan_dir>/.radogast/task.yaml, seeded from index.md.
+
+    <plan_dir> can be a full path, or (if cwd has a .1bcoder/ directory) a
+    bare plan name like "plan1" -- resolved against .1bcoder/planMD/ the
+    same way /flow deepagent_tree names its own plans.
+
+    Same wizard shape as `radogast init`, except the goal/key-terms starting
+    point comes from index.md's own text (via the same no-LLM derive_target()
+    heuristic already used there) instead of a typed sentence -- out-of-scope
+    is still a human decision, asked explicitly, not inferred."""
+    from radogast.target import Target, Verification, target_to_yaml
+
+    plan_path = _resolve_plan_dir(plan_dir)
+    if plan_path is None:
+        click.echo(
+            f"[radogast] no index.md found. Tried:\n"
+            f"  {Path(plan_dir).resolve()}\n"
+            f"  {Path.cwd() / '.1bcoder' / 'planMD' / plan_dir}\n"
+            f"-- not a deepagent_md/deepagent_tree plan directory, or wrong name?",
+            err=True,
+        )
+        sys.exit(1)
+    index_path = plan_path / "index.md"
+
+    out_dir = plan_path / ".radogast"
+    task_file = out_dir / "task.yaml"
+    if task_file.exists():
+        if not click.confirm(f"[radogast] {task_file} already exists. Overwrite?", default=False):
+            click.echo("[radogast] aborted.")
+            return
+
+    index_text = index_path.read_text(encoding="utf-8")
+    click.echo(f"\n[radogast] Initializing plan target from {index_path.name}\n")
+    preview = index_text[:400] + ("..." if len(index_text) > 400 else "")
+    click.echo(f"  {_DIM}{preview}{_R}\n")
+
+    derived = derive_target(index_text)
+    goal = derived.goal
+
+    click.echo(f"  Key terms auto-detected: {', '.join(derived.key_terms) or '(none found)'}")
+    raw_terms = click.prompt(
+        "  Key terms (comma-separated, Enter to accept auto-detected)", default="",
+    ).strip()
+    key_terms = [t.strip() for t in raw_terms.split(",") if t.strip()] if raw_terms else derived.key_terms
+
+    click.echo(f"\n  Out of scope: topics visible in index.md that should NOT be")
+    click.echo(f"  elaborated further (e.g. a low-level protocol a branch shouldn't")
+    click.echo(f"  reinvent). (comma-separated, or press Enter to skip)")
+    raw_oos = click.prompt("  Out of scope", default="").strip()
+    out_of_scope = [s.strip() for s in raw_oos.split(",") if s.strip()] if raw_oos else []
+
+    click.echo(f"\n  Mandatory terms: must appear somewhere in the plan.")
+    raw_f = click.prompt("  Mandatory terms (comma-separated, Enter to use key terms)", default="").strip()
+    mandatory_terms = [t.strip() for t in raw_f.split(",") if t.strip()] if raw_f else key_terms[:3]
+
+    target = Target(
+        goal=goal,
+        key_terms=key_terms,
+        verification=Verification(mandatory_terms=mandatory_terms),
+        out_of_scope=out_of_scope,
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    task_file.write_text(target_to_yaml(target), encoding="utf-8")
+
+    click.echo(f"\n[radogast] {task_file} written.")
+    click.echo(f"[radogast] To analyze: radogast plan analyze {plan_dir}")
+    click.echo(f"[radogast] To edit manually: {task_file}")
+    click.echo()
+
+
+_CSV_FIELDS = [
+    "id", "title", "coverage_ratio", "cumulative_coverage",
+    "out_of_scope_hits", "nearest_id", "nearest_score", "cluster_id",
+]
+
+
+def _print_plan_report(report: PlanReport, threshold: float, show_all: bool, fmt: str):
+    if fmt == "csv":
+        import csv
+        import io
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(_CSV_FIELDS)   # header row -- always first, per spec
+        for n in report.nodes:
+            near_id, near_score = n.nearest if n.nearest else ("", "")
+            writer.writerow([
+                n.id, n.title, n.coverage_ratio, n.cumulative_coverage,
+                sum(n.out_of_scope_hits.values()), near_id, near_score,
+                n.cluster_id if n.cluster_id is not None else "",
+            ])
+        click.echo(buf.getvalue(), nl=False)
+        return
+
+    if fmt == "json":
+        out = {
+            "plan_dir": report.plan_dir,
+            "embeddings_available": report.embeddings_available,
+            "mean_coverage": report.mean_coverage,
+            "final_cumulative_coverage": report.final_cumulative_coverage,
+            "total_out_of_scope_hits": report.total_out_of_scope_hits,
+            "clusters": report.clusters,
+            "term_appearances": [
+                {"term": t.term, "rank": t.rank, "first_id": t.first_id}
+                for t in report.term_appearances
+            ],
+            "nodes": [
+                {
+                    "id": n.id, "title": n.title,
+                    "coverage_ratio": n.coverage_ratio,
+                    "cumulative_coverage": n.cumulative_coverage,
+                    "out_of_scope_hits": n.out_of_scope_hits,
+                    "nearest": n.nearest,
+                    "cluster_id": n.cluster_id,
+                }
+                for n in report.nodes
+            ],
+        }
+        # ensure_ascii=True (default) deliberately, unlike _print_report's json
+        # branch above -- confirmed on real data that generated node titles can
+        # contain non-ASCII punctuation (an en-dash from a model's own output),
+        # and Windows console output encoding isn't guaranteed to round-trip it;
+        # \uXXXX-escaped JSON is valid regardless of the console's codepage.
+        click.echo(json.dumps(out, indent=2))
+        return
+
+    click.echo(f"\n{_CYA}[radogast plan]{_R} {report.plan_dir}")
+    click.echo(_SEP * 60)
+
+    if not report.embeddings_available:
+        click.echo(
+            f"{_YEL}similarity/duplicate detection not available{_R}  "
+            f"{_DIM}{_ARR}  pip install \"radogast[embed]\"{_R}\n"
+        )
+
+    n_nodes = len(report.nodes)
+    n_dup = sum(len(c) for c in report.clusters)
+    click.echo(
+        f"NODES: {n_nodes}   DUPLICATE CLUSTERS: {len(report.clusters)} "
+        f"({n_dup} nodes involved)   OUT-OF-SCOPE HITS: {report.total_out_of_scope_hits}   "
+        f"MEAN COVERAGE: {report.mean_coverage * 100:.0f}%   "
+        f"FINAL CUMULATIVE COVERAGE: {report.final_cumulative_coverage * 100:.0f}%\n"
+    )
+
+    click.echo(f"{_DIM}LEGEND:{_R}")
+    click.echo(f"{_DIM}  cov=NN%      key-term coverage for THIS node alone (0-100%, terms formally defined){_R}")
+    click.echo(f"{_DIM}  cum=NN%      RUNNING coverage: union of terms defined by this node OR any earlier{_R}")
+    click.echo(f"{_DIM}               one (tree order) -- a term counts once, re-defining it later doesn't{_R}")
+    click.echo(f"{_DIM}               add again. Should approach 100% by the last node -- a low cov per{_R}")
+    click.echo(f"{_DIM}               node is expected (no single section defines every term); a cum that{_R}")
+    click.echo(f"{_DIM}               never climbs is the actual gap signal.{_R}")
+    click.echo(f"{_DIM}  oos=N        out-of-scope term hits found in this node's own content{_R}")
+    click.echo(f"{_DIM}  cl=N         which DUPLICATE CLUSTER (below) this node belongs to, or - if none{_R}")
+    click.echo(f"{_DIM}  ~id (0.NN)   nearest OTHER node by embedding similarity, and its score{_R}")
+    click.echo()
+
+    if report.term_appearances:
+        click.echo(f"{_CYA}KEY TERM FIRST APPEARANCE{_R}  (tree order, not alphabetical):")
+        click.echo(f"  {'#':<4}{'WORD':<20}SECTION")
+        for t in report.term_appearances:
+            rank_str = f"{t.rank:<4}" if t.rank is not None else f"{_DIM}{'-':<4}{_R}"
+            sec_str = t.first_id if t.first_id is not None else f"{_DIM}-{_R}"
+            click.echo(f"  {rank_str}{t.term:<20}{sec_str}")
+        click.echo()
+
+    id_to_node = {n.id: n for n in report.nodes}
+    if report.clusters:
+        click.echo(f"{_YEL}DUPLICATE CLUSTERS{_R}  (similarity >= {threshold}):")
+        for cidx, members in enumerate(report.clusters):
+            click.echo(f"  cluster {cidx}:")
+            for m in members:
+                title = id_to_node[m].title if m in id_to_node else m
+                click.echo(f"    {_RED}~{_R} {m:<10} {title}")
+        click.echo()
+
+    # Low per-node coverage_ratio is NOT flagged on its own -- confirmed (this
+    # session) it's expected everywhere by design, a 5-way-even split scoring
+    # ~20% per node is correct, not a defect. cumulative_coverage is the
+    # metric with a real "problem" state (never climbing toward 100%), but
+    # that's a trajectory over the whole tree, not a single-node threshold --
+    # left to the human reading FINAL CUMULATIVE COVERAGE in the summary line
+    # instead of an inherently arbitrary per-row cutoff.
+    flagged = [n for n in report.nodes if n.cluster_id is not None or n.out_of_scope_hits]
+    rows = report.nodes if show_all else flagged
+
+    if rows:
+        label = "ALL NODES" if show_all else "FLAGGED NODES"
+        suffix = "" if show_all else f"/{n_nodes}"
+        click.echo(f"{label} ({len(rows)}{suffix}):")
+        for n in rows:
+            cov_pct = int(n.coverage_ratio * 100)
+            cov_c = _GRN if cov_pct >= 67 else _YEL if cov_pct >= 34 else _RED
+            cov_str = f"{cov_c}cov={cov_pct:>3}%{_R}"
+
+            cum_pct = int(n.cumulative_coverage * 100)
+            cum_c = _GRN if cum_pct >= 90 else _YEL if cum_pct >= 50 else _RED
+            cum_str = f"{cum_c}cum={cum_pct:>3}%{_R}"
+
+            oos_count = sum(n.out_of_scope_hits.values())
+            oos_c = _RED if oos_count > 0 else _DIM
+            oos_str = f"{oos_c}oos={oos_count:<2}{_R}"
+
+            if n.nearest:
+                near_id, score = n.nearest
+                near_c = _RED if score >= threshold else _DIM
+                near_str = f"{near_c}~{near_id:<10} ({score:.2f}){_R}"
+            else:
+                near_str = f"{_DIM}{'-':<10}        {_R}"
+
+            cl_c = _RED if n.cluster_id is not None else _DIM
+            cl_val = str(n.cluster_id) if n.cluster_id is not None else "-"
+            cl_str = f"{cl_c}cl={cl_val:<3}{_R}"
+
+            title = (n.title[:40] + "...") if len(n.title) > 40 else n.title
+            click.echo(f"  {n.id:<10} {title:<43} {cov_str}  {cum_str}  {oos_str}  {cl_str}  {near_str}")
+    elif not show_all:
+        click.echo(f"{_GRN}no flagged nodes{_R} -- pass --all to see the full list")
+
+    click.echo()
+
+
+@plan.command("analyze")
+@click.argument("plan_dir")
+@click.option("--target", "-t", "target_path", default=None,
+              help="Path to target YAML (default: <plan_dir>/.radogast/task.yaml).")
+@click.option("--threshold", default=0.85, type=float,
+              help="Cosine similarity >= this counts as a duplicate cluster (default 0.85). "
+                   "Not calibrated -- read the printed nearest-neighbor scores on a known "
+                   "tree before trusting a cutoff.")
+@click.option("--all", "show_all", is_flag=True, help="Show every node, not just flagged ones.")
+@click.option("--format", "-f", "fmt", default="text", type=click.Choice(["text", "json", "csv"]),
+              help="Output format (default: text). "
+                   "text = colored console report: summary line, legend, KEY TERM FIRST "
+                   "APPEARANCE table, DUPLICATE CLUSTERS breakdown, then the per-node table. "
+                   "json = the full report structure (summary counts, clusters, "
+                   "term_appearances, every node's fields) -- for scripts/further processing. "
+                   "csv = ONLY the main per-node table, header row first (id, title, "
+                   "coverage_ratio, cumulative_coverage, out_of_scope_hits, nearest_id, "
+                   "nearest_score, cluster_id) -- no clusters breakdown, no term-appearance "
+                   "table, no legend -- use json if you need those too.")
+def plan_analyze(plan_dir, target_path, threshold, show_all, fmt):
+    """Analyze a plan directory for redundancy, out-of-scope drift, and coverage.
+
+    <plan_dir> can be a full path, or (if cwd has a .1bcoder/ directory) a
+    bare plan name like "plan1" -- see 'plan init' for the same resolution."""
+    cfg = _cfg.load()
+    plan_path = _resolve_plan_dir(plan_dir)
+    if plan_path is None:
+        click.echo(
+            f"[radogast] no index.md found. Tried:\n"
+            f"  {Path(plan_dir).resolve()}\n"
+            f"  {Path.cwd() / '.1bcoder' / 'planMD' / plan_dir}\n"
+            f"-- not a deepagent_md/deepagent_tree plan directory, or wrong name?",
+            err=True,
+        )
+        sys.exit(1)
+
+    if not target_path:
+        found = plan_path / ".radogast" / "task.yaml"
+        if not found.is_file():
+            click.echo(
+                f"[radogast] no target found. Run 'radogast plan init {plan_dir}' "
+                f"first, or pass --target.", err=True,
+            )
+            sys.exit(1)
+        target_path = str(found)
+        click.echo(f"[radogast] using target: {found}", err=True)
+
+    target = load_target(target_path)
+    report = analyze_plan(str(plan_path), target, cfg, threshold=threshold)
+    _print_plan_report(report, threshold, show_all, fmt)

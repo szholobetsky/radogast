@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "radogast"
-version = "0.1.9"
+version = "0.1.10"
 description = "Universal context drift monitor for AI agent sessions"
 requires-python = ">=3.10"
 readme = {file = "README.md", content-type = "text/markdown"}
@@ -14,6 +14,7 @@ dependencies = [
     "numpy>=1.24",
     "pyyaml>=6.0",
     "rouge-score>=0.1.2",
+    "tqdm>=4.60",
 ]
 
 [project.urls]
