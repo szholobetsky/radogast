@@ -5,6 +5,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+import numpy as np
 import yaml
 
 
@@ -117,6 +118,146 @@ def derive_target(prompt_text: str) -> Target:
         key_terms=key_terms,
         verification=verification,
     )
+
+
+_SENTENCE_RE = re.compile(r'(?<=[.!?])\s+')
+
+
+def _chunk_text(text: str, max_words: int = 400) -> list[str]:
+    words = text.split()
+    chunks = [" ".join(words[i:i + max_words]) for i in range(0, len(words), max_words)]
+    return chunks or [text]
+
+
+def _document_vector(text: str, model_name: str):
+    """Mean-pooled, re-normalized embedding across ~400-word chunks of
+    `text`, not one embed() call on the whole string. A single call
+    silently truncates at the model's own max sequence length (e.g. ~512
+    tokens for BAAI/bge-small-en-v1.5, roughly 350-400 English words),
+    which would bias the "what is this document about" centroid toward
+    whatever happens to be first -- exactly wrong for a whole plan tree
+    (index.md + every item_<id>.md), where a term several levels deep is
+    just as real a project term as anything in the overview. Chunking +
+    averaging lets content from anywhere in a long document contribute.
+    Returns None if embeddings are unavailable (same graceful-degradation
+    contract as embed() itself)."""
+    from radogast.metrics.drift import embed
+
+    vecs = embed(_chunk_text(text), model_name)
+    if vecs is None:
+        return None
+    mean = vecs.mean(axis=0)
+    norm = float(np.linalg.norm(mean))
+    return mean / norm if norm > 0 else mean
+
+
+def _pick_goal_sentence(text: str, doc_vec, model_name: str, fallback: str) -> str:
+    """The sentence whose OWN embedding is closest to the whole
+    document's centroid -- same embedding-centrality principle as
+    derive_target_embedded's key_terms, applied at sentence granularity
+    instead of word granularity, so `goal` reads as an actual sentence
+    about the project instead of derive_target()'s "first 120 raw
+    characters" (which is generic instructional preamble, not project
+    content, for a composed meta-prompt)."""
+    from radogast.metrics.drift import embed
+
+    sentences = [s.strip() for s in _SENTENCE_RE.split(text) if len(s.strip()) >= 20]
+    if not sentences or doc_vec is None:
+        return fallback
+    sentences = sentences[:60]  # plenty for a representative pick, keeps this fast
+    vecs = embed(sentences, model_name)
+    if vecs is None:
+        return fallback
+    scores = vecs @ doc_vec
+    best_idx = int(scores.argmax())
+    return sentences[best_idx][:200]
+
+
+def derive_target_embedded(text: str, model_name: str = "BAAI/bge-small-en-v1.5",
+                           top_n: int = 12, reference_text: str | None = None) -> Target | None:
+    """Embedding-centrality keyword extraction: candidates are every
+    unique non-stopword word in `text` (same word regex derive_target()
+    uses), ranked by cosine similarity to a centroid embedding -- instead
+    of derive_target()'s own "first N unique words in raw document order".
+
+    Confirmed empirically this matters, not just theoretically:
+    derive_target() silently produces zero useful key_terms when `text`
+    is a composed meta-prompt (e.g. "You are an expert software architect
+    ... decompose the project requirement: <the real task>..."), because
+    every one of its 12 slots fills up with generic instructional
+    vocabulary before the scan ever reaches the real task's own words,
+    which come later in the string. Embedding centrality doesn't care
+    about position -- domain-specific nouns (project/tech names) tend to
+    score higher against the whole-document embedding than generic
+    instructional filler regardless of where they sit in the text.
+
+    `reference_text`, if given, is what the centroid is computed FROM
+    instead of `text` itself -- `text` still supplies every CANDIDATE
+    word, only the ranking target changes. Also confirmed empirically
+    necessary: `text` = a whole deepagent_md plan tree (index.md + every
+    item_<id>.md) is dominated, by sheer volume, by generic
+    implementation/architecture vocabulary ("protocols", "concurrency",
+    "scalability", "endpoints") -- that IS what most of a deeply
+    decomposed technical tree talks about at every level, regardless of
+    the project's actual domain. Domain-specific words (a project name,
+    "Kotlin", "PostgreSQL") are real but comparatively rare, localized to
+    a handful of nodes, so they lose to generic architecture-speak on
+    "how close is this word to the whole tree's own average meaning".
+    Passing the plan's own short root-task text (e.g. index.md alone) as
+    `reference_text` fixes this: candidates are still drawn from the
+    WHOLE tree (so a term several levels deep can still be found), but
+    ranked by relevance to what the project is actually ABOUT, not by
+    centrality within a document that mostly discusses HOW to build it.
+    Falls back to `text` itself when `reference_text` is empty/None, same
+    as the very first version of this function (single-text centrality).
+
+    A light same-first-5-characters dedup skips near-duplicate stem
+    variants (decompose/decomposition/decomposed/recursive/recursively
+    are all "the same word" for this purpose) so the fixed top_n budget
+    isn't spent on several spellings of one concept.
+
+    Returns None (not a raised error) if sentence-transformers/the model
+    aren't available -- same graceful-degradation contract as
+    metrics.similarity.embed_all -- so callers fall back to plain
+    derive_target() instead of failing outright."""
+    from radogast.metrics.drift import embed
+
+    words = re.findall(r'\b[A-Za-zА-Яа-яІіЇїЄєҐґ][A-Za-zА-Яа-яІіЇїЄєҐґ\-]{2,}\b', text)
+    seen_lower: set[str] = set()
+    candidates: list[str] = []
+    for w in words:
+        lw = w.lower()
+        if lw in _STOPWORDS or lw in _INTENT_VERBS or lw in seen_lower:
+            continue
+        seen_lower.add(lw)
+        candidates.append(w)
+        if len(candidates) >= 500:  # safety cap for a very large plan tree
+            break
+    if not candidates:
+        return None
+
+    doc_vec = _document_vector(reference_text.strip() if reference_text and reference_text.strip() else text, model_name)
+    if doc_vec is None:
+        return None
+    cand_vecs = embed(candidates, model_name)
+    if cand_vecs is None:
+        return None
+    scores = cand_vecs @ doc_vec
+
+    ranked = sorted(zip(candidates, scores), key=lambda item: -item[1])
+    key_terms: list[str] = []
+    used_prefixes: set[str] = set()
+    for term, _score in ranked:
+        prefix = term.lower()[:5]
+        if prefix in used_prefixes:
+            continue
+        used_prefixes.add(prefix)
+        key_terms.append(term)
+        if len(key_terms) >= top_n:
+            break
+
+    goal = _pick_goal_sentence(text, doc_vec, model_name, fallback=text.split("\n")[0][:120])
+    return Target(goal=goal, key_terms=key_terms, verification=Verification(mandatory_terms=key_terms[:3]))
 
 
 def target_to_yaml(target: Target) -> str:

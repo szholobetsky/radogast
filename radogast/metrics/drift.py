@@ -8,10 +8,40 @@ _model_cache: dict[str, object] = {}
 def _get_model(model_name: str):
     if model_name not in _model_cache:
         try:
+            import os
             import sys
-            print(f"  [radogast] loading model {model_name}...", file=sys.stderr, flush=True)
-            from sentence_transformers import SentenceTransformer
-            _model_cache[model_name] = SentenceTransformer(model_name)
+            # sentence_transformers/huggingface_hub otherwise contacts the
+            # HF Hub on EVERY load just to check for a newer revision, even
+            # when the weights are already fully cached locally --
+            # confirmed live: "Loading weights" itself completes near-
+            # instantly from cache, the delay/"sending unauthenticated
+            # requests to the HF Hub" warning is purely that metadata
+            # round-trip, not a re-download. HF_HUB_OFFLINE=1 skips it
+            # entirely when cached; only set if the caller hasn't already
+            # picked a value. MUST happen before `import sentence_transformers`
+            # (transitively imports huggingface_hub) -- confirmed live that
+            # setting it afterward is too late, huggingface_hub reads/caches
+            # this at import time, not per-call.
+            had_env = "HF_HUB_OFFLINE" in os.environ
+            if not had_env:
+                os.environ["HF_HUB_OFFLINE"] = "1"
+            try:
+                from sentence_transformers import SentenceTransformer
+                print(f"  [radogast] loading model {model_name}...", file=sys.stderr, flush=True)
+                _model_cache[model_name] = SentenceTransformer(model_name)
+            except Exception:
+                # Not cached locally yet (first-ever use of this model on
+                # this machine, or the forced-offline import path failed
+                # outright) -- fall back to a real, network-allowed load so
+                # it downloads and caches normally. Re-imports with a fresh
+                # sys.modules entry aren't needed: huggingface_hub reads the
+                # env var at call time inside its own request functions too,
+                # not only at its own module import.
+                if not had_env:
+                    del os.environ["HF_HUB_OFFLINE"]
+                from sentence_transformers import SentenceTransformer
+                print(f"  [radogast] loading model {model_name}...", file=sys.stderr, flush=True)
+                _model_cache[model_name] = SentenceTransformer(model_name)
             print(f"  [radogast] model ready.", file=sys.stderr, flush=True)
         except ImportError:
             return None

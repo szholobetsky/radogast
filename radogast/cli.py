@@ -9,7 +9,7 @@ import click
 import yaml
 
 from radogast import config as _cfg
-from radogast.target import load_target, derive_target, target_to_yaml, load_messages
+from radogast.target import load_target, derive_target, derive_target_embedded, target_to_yaml, load_messages
 from radogast.analyzer import analyze, RadogastReport
 from radogast.plan_analyzer import analyze_plan, PlanReport
 
@@ -518,11 +518,51 @@ def target():
 
 
 @target.command("derive")
-@click.argument("prompt_text")
+@click.argument("prompt_text", required=False, default=None)
 @click.option("--output", "-o", default=None, help="Write YAML to this file.")
-def target_derive(prompt_text, output):
-    """Auto-generate a minimal target YAML from a plain-text prompt."""
-    t = derive_target(prompt_text)
+@click.option("--embed", "use_embed", is_flag=True,
+              help="Rank key terms by embedding-centrality (closest to the whole "
+                   "text's own embedding) instead of first-appearance-in-text order. "
+                   "Much better when prompt_text is a composed meta-prompt (the real "
+                   "task doesn't come first in the string) -- see "
+                   "derive_target_embedded()'s own docstring for a worked example. "
+                   "Falls back to the plain heuristic if sentence-transformers/the "
+                   "model aren't available (pip install \"radogast[embed]\").")
+@click.option("--model", "model_name", default="BAAI/bge-small-en-v1.5",
+              help="Embedding model for --embed.")
+@click.option("--reference", "reference_text", default=None,
+              help="With --embed, rank key terms by relevance to THIS (short) text "
+                   "instead of to PROMPT_TEXT's own centroid -- PROMPT_TEXT still "
+                   "supplies every candidate word. Use when PROMPT_TEXT is a large, "
+                   "implementation-heavy document (e.g. a whole plan tree): it would "
+                   "otherwise be dominated by generic architecture vocabulary "
+                   "(\"protocols\", \"concurrency\", \"scalability\") that's simply "
+                   "what most of a deep technical tree talks about, regardless of the "
+                   "project's actual domain. Pass the project's own short root-task "
+                   "description here so terms are ranked by relevance to WHAT the "
+                   "project is about, not by centrality within a document that mostly "
+                   "discusses HOW to build it -- see derive_target_embedded()'s own "
+                   "docstring for the full reasoning.")
+def target_derive(prompt_text, output, use_embed, model_name, reference_text):
+    """Auto-generate a minimal target YAML from a plain-text prompt.
+
+    PROMPT_TEXT may be omitted to read from stdin instead -- needed for
+    anything long (e.g. a whole plan tree's worth of text): a command-line
+    argument has an OS-level length ceiling (confirmed live on Windows,
+    CreateProcess fails outright around tens of KB with "The filename or
+    extension is too long"), stdin has no such limit."""
+    if prompt_text is None:
+        prompt_text = sys.stdin.read()
+    t = None
+    if use_embed:
+        t = derive_target_embedded(prompt_text, model_name, reference_text=reference_text)
+        if t is None:
+            click.echo(
+                "[radogast] --embed unavailable (pip install \"radogast[embed]\") "
+                "-- falling back to the plain heuristic", err=True,
+            )
+    if t is None:
+        t = derive_target(prompt_text)
     yaml_text = target_to_yaml(t)
     if output:
         Path(output).write_text(yaml_text, encoding="utf-8")
