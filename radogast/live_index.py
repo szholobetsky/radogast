@@ -21,7 +21,7 @@ from radogast.metrics.similarity import is_ancestor
 
 
 class LivePlanIndex:
-    def __init__(self, model_name: str = "BAAI/bge-small-en-v1.5", threshold: float = 0.85):
+    def __init__(self, model_name: str = "auto", threshold: float = 0.85):
         self.model_name = model_name
         self.threshold = threshold
         self.ids: list[str] = []

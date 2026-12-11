@@ -1,4 +1,4 @@
-﻿"""Target schema: load from YAML, auto-derive from plain text prompt."""
+"""Target schema: load from YAML, auto-derive from plain text prompt."""
 from __future__ import annotations
 import json
 import re
@@ -173,7 +173,7 @@ def _pick_goal_sentence(text: str, doc_vec, model_name: str, fallback: str) -> s
     return sentences[best_idx][:200]
 
 
-def derive_target_embedded(text: str, model_name: str = "BAAI/bge-small-en-v1.5",
+def derive_target_embedded(text: str, model_name: str = "auto",
                            top_n: int = 12, reference_text: str | None = None) -> Target | None:
     """Embedding-centrality keyword extraction: candidates are every
     unique non-stopword word in `text` (same word regex derive_target()

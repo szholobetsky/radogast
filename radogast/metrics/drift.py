@@ -1,8 +1,115 @@
-﻿"""Embedding-based drift angle between origin vector and current context window."""
+"""Embedding-based drift angle between origin vector and current context window.
+
+The embedding model (config "embedding_model", every command's --model):
+  "auto"                       sentence-transformers when installed (radogast[embed]) -> bge-small as
+                               before; else Ollama, when it answers and has an embedding model
+                               (granite-embedding:30m first, else the first model whose capabilities
+                               say "embedding"); else none: marker words only, as without [embed]
+  "BAAI/bge-small-en-v1.5" ... a sentence-transformers model (needs radogast[embed])
+  "ollama://name[@host:port]"  an Ollama embedding model; no torch needed
+Ollama's address: the key's own @host, else config "ollama_host", else $OLLAMA_HOST, else this machine.
+The drift thresholds (40 / 65 degrees) were set on bge-small: another model spreads its angles
+differently.
+"""
 from __future__ import annotations
+import json
+import os
+import sys
+import urllib.request
 import numpy as np
 
 _model_cache: dict[str, object] = {}
+
+ST_DEFAULT = "BAAI/bge-small-en-v1.5"
+OLLAMA_PREFERRED = "granite-embedding:30m"
+OLLAMA_DEFAULT_HOST = "http://127.0.0.1:11434"     # never "localhost": on Windows it tries ::1 first
+OLLAMA_BATCH = 16
+_auto: list = []                                   # the resolved "auto", once per process
+
+
+def _norm_host(h: str) -> str:
+    h = (h or "").strip().rstrip("/")
+    if not h:
+        return ""
+    if not h.startswith(("http://", "https://")):
+        h = "http://" + h
+    if h.count(":") < 2:                           # no port
+        h += ":11434"
+    return h
+
+
+def ollama_host(key_host: str = "") -> str:
+    if key_host:
+        return _norm_host(key_host)
+    try:
+        from radogast import config
+        h = config.load().get("ollama_host") or ""
+    except Exception:
+        h = ""
+    return _norm_host(h) or _norm_host(os.environ.get("OLLAMA_HOST", "")) or OLLAMA_DEFAULT_HOST
+
+
+def _split_ollama(model_key: str) -> tuple[str, str]:
+    rest = model_key[len("ollama://"):]
+    name, _, host = rest.partition("@")
+    return name, ollama_host(host)
+
+
+def _get(url: str, body: dict | None = None, timeout: float = 5):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+def ollama_embedding_models(host: str) -> list[str]:
+    """The models at `host` whose capabilities say "embedding" ([] when Ollama does not answer)."""
+    try:
+        names = [m["name"] for m in _get(host + "/api/tags", timeout=3).get("models", [])]
+    except Exception:
+        return []
+    out = []
+    for n in names:
+        try:
+            if "embedding" in (_get(host + "/api/show", {"model": n}, timeout=5).get("capabilities") or []):
+                out.append(n)
+        except Exception:
+            pass
+    return out
+
+
+def resolve_model(model_name: str) -> str | None:
+    """"auto" -> the model this computer can run (see the module's docstring); others as given."""
+    if (model_name or "auto") != "auto":
+        return model_name
+    if not _auto:
+        try:
+            import sentence_transformers  # noqa: F401
+            _auto.append(ST_DEFAULT)
+        except ImportError:
+            host = ollama_host()
+            found = ollama_embedding_models(host)
+            pick = next((m for m in found if m.split(":latest")[0] == OLLAMA_PREFERRED), None) \
+                or (found[0] if found else None)
+            _auto.append(f"ollama://{pick}" if pick else None)
+            if pick:
+                print(f"  [radogast] embeddings: {pick} at {host} (Ollama)", file=sys.stderr, flush=True)
+    return _auto[0]
+
+
+def _ollama_embed(texts: list[str], model_key: str) -> np.ndarray | None:
+    name, host = _split_ollama(model_key)
+    vecs = []
+    try:
+        for i in range(0, len(texts), OLLAMA_BATCH):
+            r = _get(host + "/api/embed", {"model": name, "input": texts[i:i + OLLAMA_BATCH]}, timeout=300)
+            vecs.extend(r["embeddings"])
+    except Exception as e:
+        print(f"  [radogast] Ollama embeddings unavailable ({name} at {host}): {e}", file=sys.stderr, flush=True)
+        return None
+    v = np.asarray(vecs, dtype=np.float32)
+    n = np.linalg.norm(v, axis=1, keepdims=True)
+    return v / np.where(n == 0, 1.0, n)
 
 
 def _get_model(model_name: str):
@@ -55,6 +162,11 @@ def embed(texts: list[str], model_name: str, show_progress: bool = False) -> np.
     passes True explicitly -- hundreds of texts, and the model's own
     sentence_transformers.encode() progress bar (tqdm-based) is the natural,
     already-built place to show it, not a hand-rolled wrapper loop."""
+    model_name = resolve_model(model_name)
+    if model_name is None:
+        return None
+    if model_name.startswith("ollama://"):
+        return _ollama_embed(list(texts), model_name)
     model = _get_model(model_name)
     if model is None:
         return None

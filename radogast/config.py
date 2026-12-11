@@ -1,11 +1,11 @@
-﻿"""Configuration: defaults + optional .radogast/ override."""
+"""Configuration: defaults + optional .radogast/ override."""
 from pathlib import Path
 import yaml
 
 WINDOWS: list[int] = [1, 3, 5]
 DRIFT_THRESHOLD_DEG: float = 40.0
 BIAS_THRESHOLD: float = 3.0
-EMBEDDING_MODEL: str = "BAAI/bge-small-en-v1.5"
+EMBEDDING_MODEL: str = "auto"   # sentence-transformers bge-small, else an Ollama embedding model (metrics/drift.py)
 HYBRID: bool = True
 TREND_SEGMENTS: int = 7   # sparkline bars per term
 

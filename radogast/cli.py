@@ -1,4 +1,4 @@
-﻿"""CLI entry point: radogast init | analyze | watch | target derive | target validate | plan init | plan analyze"""
+"""CLI entry point: radogast init | analyze | watch | target derive | target validate | plan init | plan analyze"""
 from __future__ import annotations
 import json
 import sys
@@ -118,7 +118,7 @@ def _print_report(report: RadogastReport, target, fmt: str):
     if report.drift_angle is not None:
         click.echo(f"DRIFT:    {dc}{report.drift_angle:5.1f}deg  {ds}{_R}")
     else:
-        click.echo(f"DRIFT:    {_YEL}not available{_R}  {_DIM}{_ARR}  pip install \"radogast[embed]\"{_R}")
+        click.echo(f"DRIFT:    {_YEL}not available{_R}  {_DIM}{_ARR}  pip install \"radogast[embed]\", or an Ollama embedding model (ollama pull granite-embedding:30m){_R}")
 
     # milestone
     if report.active_milestone:
@@ -528,8 +528,9 @@ def target():
                    "derive_target_embedded()'s own docstring for a worked example. "
                    "Falls back to the plain heuristic if sentence-transformers/the "
                    "model aren't available (pip install \"radogast[embed]\").")
-@click.option("--model", "model_name", default="BAAI/bge-small-en-v1.5",
-              help="Embedding model for --embed.")
+@click.option("--model", "model_name", default="auto",
+              help="Embedding model for --embed: auto (bge-small with radogast[embed], else an Ollama "
+                   "embedding model), a sentence-transformers name, or ollama://name[@host].")
 @click.option("--reference", "reference_text", default=None,
               help="With --embed, rank key terms by relevance to THIS (short) text "
                    "instead of to PROMPT_TEXT's own centroid -- PROMPT_TEXT still "
@@ -558,7 +559,7 @@ def target_derive(prompt_text, output, use_embed, model_name, reference_text):
         t = derive_target_embedded(prompt_text, model_name, reference_text=reference_text)
         if t is None:
             click.echo(
-                "[radogast] --embed unavailable (pip install \"radogast[embed]\") "
+                "[radogast] --embed unavailable (pip install \"radogast[embed]\", or an Ollama embedding model) "
                 "-- falling back to the plain heuristic", err=True,
             )
     if t is None:
@@ -766,7 +767,7 @@ def _print_plan_report(report: PlanReport, threshold: float, show_all: bool, fmt
     if not report.embeddings_available:
         click.echo(
             f"{_YEL}similarity/duplicate detection not available{_R}  "
-            f"{_DIM}{_ARR}  pip install \"radogast[embed]\"{_R}\n"
+            f"{_DIM}{_ARR}  pip install \"radogast[embed]\", or an Ollama embedding model (ollama pull granite-embedding:30m){_R}\n"
         )
 
     n_nodes = len(report.nodes)

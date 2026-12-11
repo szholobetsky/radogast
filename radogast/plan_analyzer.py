@@ -70,7 +70,7 @@ def analyze_plan(plan_dir: str, target: Target, cfg: dict,
     if not nodes:
         return PlanReport(plan_dir=plan_dir, embeddings_available=False)
 
-    embed_model = cfg.get("embedding_model", "BAAI/bge-small-en-v1.5")
+    embed_model = cfg.get("embedding_model", "auto")
     vecs = similarity.embed_all(nodes, embed_model)
     embeddings_available = vecs is not None
 

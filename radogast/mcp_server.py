@@ -1,4 +1,4 @@
-﻿"""FastMCP server — exposes Radogast as MCP tools (port 3700)."""
+"""FastMCP server — exposes Radogast as MCP tools (port 3700)."""
 from __future__ import annotations
 import asyncio
 import json
@@ -69,7 +69,7 @@ def get_drift_score(messages_json: str, goal: str, key_terms: str) -> str:
 
     result = compute_drift(
         contents, goal, terms,
-        cfg.get("embedding_model", "BAAI/bge-small-en-v1.5"),
+        cfg.get("embedding_model", "auto"),
         max_window=max(cfg.get("windows", [5])),
     )
     return json.dumps(result)

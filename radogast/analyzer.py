@@ -1,4 +1,4 @@
-﻿"""Orchestrates all metrics and produces a RadogastReport."""
+"""Orchestrates all metrics and produces a RadogastReport."""
 from __future__ import annotations
 import re
 from dataclasses import dataclass, field
@@ -55,7 +55,7 @@ def analyze(
     context_text = "\n".join(contents)
     target_text = target.goal + " " + " ".join(target.key_terms)
     windows: list[int] = cfg.get("windows", [1, 3, 5])
-    embed_model: str = cfg.get("embedding_model", "BAAI/bge-small-en-v1.5")
+    embed_model: str = cfg.get("embedding_model", "auto")
     hybrid: bool = cfg.get("hybrid", True)
     drift_thresh: float = float(cfg.get("drift_threshold_deg", 40.0))
     bias_thresh: float = float(cfg.get("bias_threshold", 3.0))
